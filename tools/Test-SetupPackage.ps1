@@ -52,7 +52,19 @@ class SetupStub {
         }
         File.AppendAllText(Environment.GetEnvironmentVariable("SHERPAAXIS_SETUP_TEST_TRACE"), hidHide ? "hidhide\n" : dfu ? "dfuse\n" : configure ? "configure\n" : "driver\n");
         int result = int.Parse(Environment.GetEnvironmentVariable(hidHide ? "SHERPAAXIS_SETUP_TEST_HIDHIDE" : dfu ? "SHERPAAXIS_SETUP_TEST_DFUSE" : configure ? "SHERPAAXIS_SETUP_TEST_CONFIGURE" : "SHERPAAXIS_SETUP_TEST_DRIVER"));
-        if (!configure && !dfu && !hidHide && result == 0) File.WriteAllText(Environment.GetEnvironmentVariable("SHERPAAXIS_SETUP_TEST_LIBRARY"), "installed");
+        if (!configure && !dfu && !hidHide) {
+            string log = Array.Find(args, arg => arg.StartsWith("/LOG=", StringComparison.Ordinal));
+            if (args.Length != 6 || Array.IndexOf(args, "/NORESTART") < 0 ||
+                Array.IndexOf(args, @"/COMPONENTS=Apps,Apps\vJoyConf") < 0 || log == null) return 1639;
+            File.WriteAllText(log.Substring(5), "vJoy fixture log");
+            if (result == 0) File.WriteAllText(Environment.GetEnvironmentVariable("SHERPAAXIS_SETUP_TEST_LIBRARY"), "installed");
+            var hold = Environment.GetEnvironmentVariable("SHERPAAXIS_SETUP_TEST_VJOY_HOLD");
+            if (!string.IsNullOrEmpty(hold)) {
+                File.WriteAllText(hold + ".pid", System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
+                DateTime deadline = DateTime.UtcNow.AddSeconds(30);
+                while (File.Exists(hold) && DateTime.UtcNow < deadline) System.Threading.Thread.Sleep(50);
+            }
+        }
         if (hidHide && result == 0) File.WriteAllText(Environment.GetEnvironmentVariable("SHERPAAXIS_SETUP_TEST_LIBRARY") + ".hidhide", "installed");
         return result;
     }
@@ -64,7 +76,7 @@ $vendorExecutable = Join-Path $testRoot 'SherpaAxis.SetupTest.Vendor.exe'
 Copy-Item -LiteralPath $stub -Destination $vendorExecutable
 $vendorProcess = $null
 $stubHash = (Get-FileHash -LiteralPath $stub -Algorithm SHA256).Hash
-$variables = @('SHERPAAXIS_SETUP_TEST_HIDHIDE', 'SHERPAAXIS_SETUP_TEST_DFUSE', 'SHERPAAXIS_SETUP_TEST_TRACE', 'SHERPAAXIS_SETUP_TEST_CONFIGURE', 'SHERPAAXIS_SETUP_TEST_DRIVER', 'SHERPAAXIS_SETUP_TEST_LIBRARY', 'SHERPAAXIS_SETUP_TEST_REMOVE', 'SHERPAAXIS_SETUP_TEST_DATA_REMOVE', 'SHERPAAXIS_SETUP_TEST_DATA')
+$variables = @('SHERPAAXIS_SETUP_TEST_HIDHIDE', 'SHERPAAXIS_SETUP_TEST_DFUSE', 'SHERPAAXIS_SETUP_TEST_TRACE', 'SHERPAAXIS_SETUP_TEST_CONFIGURE', 'SHERPAAXIS_SETUP_TEST_DRIVER', 'SHERPAAXIS_SETUP_TEST_LIBRARY', 'SHERPAAXIS_SETUP_TEST_REMOVE', 'SHERPAAXIS_SETUP_TEST_DATA_REMOVE', 'SHERPAAXIS_SETUP_TEST_DATA', 'SHERPAAXIS_SETUP_TEST_VJOY_HOLD')
 $previousEnvironment = @{}
 foreach ($name in $variables) { $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 $env:SHERPAAXIS_SETUP_TEST_TRACE = $trace
@@ -97,7 +109,7 @@ function Get-RealStartupSnapshot {
 function Build-Fixture {
     param([string]$Name, [string]$Version = '0.1.0', [string]$Hash = $stubHash, [string]$HidHideHash = $stubHash)
     $output = Join-Path $testRoot $Name
-    $compileOutput = & $CompilerPath /Q /DInstallerTest=1 /DVendorControlProcess=SherpaAxis.SetupTest.Vendor.exe "/DAppSource=$payload" "/DVJoyInstaller=$stub" "/DHidHideInstaller=$stub" "/DHidHideHash=$HidHideHash" "/DHidHideCli=$library.hidhide" "/DVJoyHash=$Hash" "/DVJoyLibrary=$library" "/DSetupOutput=$output" "/DAppVersion=$Version" (Join-Path $repositoryDirectory 'installer/Setup.iss') 2>&1
+    $compileOutput = & $CompilerPath /Q /DInstallerTest=1 /DVendorControlProcess=SherpaAxis.SetupTest.Vendor.exe /DVJoySetupName=SherpaAxis.SetupTest.VJoy.exe /DVJoyTimeoutMs=2000 "/DAppSource=$payload" "/DVJoyInstaller=$stub" "/DHidHideInstaller=$stub" "/DHidHideHash=$HidHideHash" "/DHidHideCli=$library.hidhide" "/DVJoyHash=$Hash" "/DVJoyLibrary=$library" "/DSetupOutput=$output" "/DAppVersion=$Version" (Join-Path $repositoryDirectory 'installer/Setup.iss') 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Fixture compilation failed: $compileOutput" }
     $executable = Join-Path $output 'Setup.exe'
     $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo($executable)
@@ -106,10 +118,13 @@ function Build-Fixture {
 }
 
 function Invoke-Fixture {
-    param([string]$Executable, [string]$Name, [int]$Expected, [string]$Language = 'english', [string[]]$ExtraArgs = @())
+    param([string]$Executable, [string]$Name, [int]$Expected, [string]$Language = 'english', [string[]]$ExtraArgs = @(), [switch]$WaitForSetupOnly)
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/LANG=$Language", '/RESTARTEXITCODE=3010', "/DIR=`"$installDirectory`"", "/LOG=`"$(Join-Path $testRoot ($Name + '.log'))`"")
-    $process = Start-Process -FilePath $Executable -ArgumentList ($arguments + $ExtraArgs) -WindowStyle Hidden -Wait -PassThru
-    Assert-Setup ($process.ExitCode -eq $Expected) "$Name returned $($process.ExitCode), expected $Expected."
+    $process = Start-Process -FilePath $Executable -ArgumentList ($arguments + $ExtraArgs) -WindowStyle Hidden -PassThru -Wait:(-not $WaitForSetupOnly)
+    try {
+        Assert-Setup ($process.WaitForExit(45000)) "$Name did not finish."
+        Assert-Setup ($process.ExitCode -eq $Expected) "$Name returned $($process.ExitCode), expected $Expected."
+    } finally { $process.Dispose() }
 }
 
 function Reset-Fixture {
@@ -119,6 +134,7 @@ function Reset-Fixture {
     $env:SHERPAAXIS_SETUP_TEST_DFUSE = '0'
     $env:SHERPAAXIS_SETUP_TEST_DRIVER = '0'
     $env:SHERPAAXIS_SETUP_TEST_CONFIGURE = '0'
+    $env:SHERPAAXIS_SETUP_TEST_VJOY_HOLD = ''
     foreach ($file in @($trace, $library, "$library.deferred", "$library.hidhide")) {
         if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
     }
@@ -227,6 +243,33 @@ try {
     Assert-Setup ((Get-Content -LiteralPath $trace -Raw).Trim() -eq 'driver') 'Configuration ran after failed driver installation.'
     Assert-Setup (-not (Test-Path -LiteralPath $uninstallKey)) 'Driver failure installed the app.'
     Write-Output 'PASS: prerequisite installation failure'
+
+    Reset-Fixture
+    $hold = Join-Path $testRoot 'wait for vJoy'
+    $env:SHERPAAXIS_SETUP_TEST_VJOY_HOLD = $hold
+    Set-Content -LiteralPath $hold -Value 'hold'
+    $heldDriver = $null
+    try {
+        Invoke-Fixture $setup 'driver-timeout' 7 -WaitForSetupOnly
+        $heldDriver = Get-Process -Id ([int](Get-Content -LiteralPath "$hold.pid"))
+        Assert-Setup (-not $heldDriver.HasExited) 'Setup terminated the timed-out driver installer.'
+        Assert-Setup ((Get-Content -LiteralPath (Join-Path $testRoot 'driver-timeout.log') -Raw) -match 'vJoy installation timed out') 'Timeout was not logged.'
+        Assert-Setup (Test-Path -LiteralPath (Join-Path $testRoot 'driver-timeout.vjoy.log')) 'The separate vJoy log is missing.'
+        Assert-Setup (Test-Path -LiteralPath $library) 'Fixture did not copy the runtime before timing out.'
+        Assert-Setup (-not (Test-Path -LiteralPath $uninstallKey)) 'Timed-out prerequisite installed the app.'
+        Invoke-Fixture $setup 'driver-still-running' 7
+        Assert-Setup ((Get-Content -LiteralPath $trace -Raw).Trim() -eq 'driver') 'Retry ran prerequisites while vJoy was active.'
+    } finally {
+        Remove-Item -LiteralPath $hold
+        if ($heldDriver) {
+            try { Assert-Setup ($heldDriver.WaitForExit(5000)) 'Held fixture driver did not exit.' }
+            finally { $heldDriver.Dispose() }
+        }
+    }
+    Invoke-Fixture $setup 'driver-finished' 0
+    Assert-Setup ((Get-Content -LiteralPath $trace -Raw).Trim() -eq "driver`nhidhide`nconfigure`ndfuse") 'Retry did not reuse the completed vJoy installation.'
+    Uninstall-Fixture
+    Write-Output 'PASS: vJoy timeout, active installer protection and retry'
 
     Reset-Fixture
     $env:SHERPAAXIS_SETUP_TEST_DRIVER = '3010'

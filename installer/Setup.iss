@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "1.6.12"
+  #define AppVersion "1.6.13"
 #endif
 #ifndef AppSource
   #define AppSource "..\publish\v" + AppVersion + "\app"
@@ -12,6 +12,12 @@
 #endif
 #ifndef VJoyLibrary
   #define VJoyLibrary "{commonpf64}\vJoy\x64\vJoyInterface.dll"
+#endif
+#ifndef VJoyTimeoutMs
+  #define VJoyTimeoutMs 300000
+#endif
+#ifndef VJoySetupName
+  #define VJoySetupName "vJoySetup.exe"
 #endif
 #ifndef SetupOutput
   #define SetupOutput "..\publish\v" + AppVersion
@@ -81,6 +87,14 @@ english.CloseVendorControl=FEEL-VR Control is running. Exit it completely, inclu
 ukrainian.CloseVendorControl=FEEL-VR Control запущено. Повністю закрийте програму, зокрема її значок у системному треї, а потім натисніть «Повторити», щоб продовжити встановлення.
 english.VendorControlCheckFailed=Could not check whether FEEL-VR Control is running. Restart Windows and run Setup again. Details: %1
 ukrainian.VendorControlCheckFailed=Не вдалося перевірити, чи запущено FEEL-VR Control. Перезавантажте Windows і запустіть інсталятор знову. Подробиці: %1
+english.InstallingVJoy=Installing the vJoy driver and runtime. This can take up to five minutes.
+ukrainian.InstallingVJoy=Встановлюємо драйвер і бібліотеки vJoy. Це може тривати до п’яти хвилин.
+english.VJoyInstallerActive=The vJoy installer is still running. If it does not finish, restart Windows. Before retrying, close controller apps and games and temporarily disconnect pedals and other game controllers.
+ukrainian.VJoyInstallerActive=Інсталятор vJoy ще працює. Якщо він не завершиться, перезавантажте Windows. Перед наступною спробою закрийте ігри й програми для контролерів і тимчасово від’єднайте педалі та інші ігрові контролери.
+english.VJoyProcessCheckFailed=Could not check whether the vJoy installer is still running. Details: %1
+ukrainian.VJoyProcessCheckFailed=Не вдалося перевірити, чи інсталятор vJoy ще працює. Подробиці: %1
+english.VJoyInstallerTimedOut=vJoy installation timed out. %1%n%nDriver log: %2
+ukrainian.VJoyInstallerTimedOut=Час очікування завершення встановлення vJoy минув. %1%n%nЖурнал драйвера: %2
 english.RemoveOwnedDrivers=Also remove vJoy, HidHide and the DfuSe USB driver installed by SherpaAxis?%n%nOnly recorded, unchanged components are eligible. Pre-existing drivers and profiles are preserved. Other applications may need these shared drivers.%n%nChoose No to keep drivers, or Cancel to stop uninstalling.
 ukrainian.RemoveOwnedDrivers=Також видалити vJoy, HidHide та USB-драйвер DfuSe, встановлені SherpaAxis?%n%nВидаляються лише записані та незмінені компоненти. Наявні раніше драйвери та профілі зберігаються. Ці спільні драйвери можуть бути потрібні іншим програмам.%n%nОберіть «Ні», щоб залишити драйвери, або «Скасувати», щоб припинити видалення.
 english.UninstallReleaseFailed=Input configuration could not be released. Close SherpaAxis and other controller apps, then retry uninstalling.
@@ -98,9 +112,10 @@ ukrainian.SavedDataRemovalFailed=Не вдалося повністю видал
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "{#AppSource}\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#VJoyInstaller}"; DestDir: "{tmp}"; DestName: "vJoySetup.exe"; Flags: dontcopy
+Source: "{#VJoyInstaller}"; DestDir: "{tmp}"; DestName: "{#VJoySetupName}"; Flags: dontcopy
+Source: "Run-VJoyInstaller.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "{#HidHideInstaller}"; DestDir: "{tmp}"; DestName: "HidHideSetup.exe"; Flags: dontcopy
+Source: "{#AppSource}\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "Complete-VJoySetup.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "vJoy-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "HidHide-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
@@ -270,6 +285,7 @@ begin
   PreExisting := DriverPackageExists('hidhide.inf') or RegKeyExists(HKLM64,
     'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{01E0AB21-D1CC-42B4-9DFF-84FFE4F26DAF}');
   WizardForm.PreparingLabel.Caption := 'Installing HidHide duplicate-input protection...';
+  WizardForm.PreparingLabel.Visible := True;
   ExtractTemporaryFile('HidHideSetup.exe');
   InstallerPath := ExpandConstant('{tmp}\HidHideSetup.exe');
   if CompareText(GetSHA256OfFile(InstallerPath), '{#HidHideHash}') <> 0 then
@@ -294,16 +310,21 @@ begin
     Result := 'HidHide installation did not provide its configuration tool. Restart Windows and run Setup again.';
 end;
 
-function CheckVendorControl: String;
+function HasMatchingProcess(const Filter: String): Boolean;
 var
   Locator, Services, Processes: Variant;
 begin
+  Locator := CreateOleObject('WbemScripting.SWbemLocator');
+  Services := Locator.ConnectServer('.', 'root\CIMV2');
+  Processes := Services.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE ' + Filter);
+  Result := Processes.Count > 0;
+end;
+
+function CheckVendorControl: String;
+begin
   Result := '';
   try
-    Locator := CreateOleObject('WbemScripting.SWbemLocator');
-    Services := Locator.ConnectServer('.', 'root\CIMV2');
-    Processes := Services.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE Name = ''{#VendorControlProcess}''');
-    if Processes.Count > 0 then
+    if HasMatchingProcess('Name = ''{#VendorControlProcess}''') then
       Result := CustomMessage('CloseVendorControl');
   except
     Result := FmtMessage(CustomMessage('VendorControlCheckFailed'), [GetExceptionMessage]);
@@ -311,44 +332,57 @@ begin
   if Result <> '' then Log(Result);
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function PrepareVJoy: String;
 var
   ExitCode: Integer;
-  InstallerPath: String;
+  InstallerPath, LogFile: String;
   PreExisting: Boolean;
 begin
-  Result := CheckVendorControl;
-  if Result <> '' then Exit;
+  Result := '';
+  { The vendor copies the runtime before finishing driver setup. Check for an active installer first. }
+  try
+    if HasMatchingProcess('Name = ''{#VJoySetupName}''' +
 #ifndef InstallerTest
-  if CompareText(RemoveBackslashUnlessRoot(ExpandFileName(WizardDirValue)),
-    ExpandConstant('{autopf}\SherpaAxis')) <> 0 then
-  begin
-    Result := 'SherpaAxis must be installed in Program Files so its driver setup tools remain protected.';
-    Exit;
-  end;
+      ' OR Name = ''vJoySetup.tmp'' OR Name = ''vJoyInstall.exe''' +
+      ' OR Name = ''vJoySetup_v2.2.2.0_Win10_Win11.exe''' +
 #endif
-  if ExpandConstant('{param:AUTOUPDATE|0}') = '1' then Exit;
-  if not (DriverInstalled or FileExists(ExpandConstant('{#VJoyLibrary}'))) then
-  begin
+      '') then
+      Result := CustomMessage('VJoyInstallerActive');
+  except
+    Result := FmtMessage(CustomMessage('VJoyProcessCheckFailed'), [GetExceptionMessage]);
+  end;
+  if Result <> '' then Exit;
+  if DriverInstalled or FileExists(ExpandConstant('{#VJoyLibrary}')) then Exit;
+
   PreExisting := DriverPackageExists('vjoy.inf') or
     FileExists(ExpandConstant('{commonpf64}\vJoy\unins000.exe')) or
     RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\vjoy');
-  WizardForm.PreparingLabel.Caption := 'Installing the vJoy driver and runtime...';
-  ExtractTemporaryFile('vJoySetup.exe');
-  InstallerPath := ExpandConstant('{tmp}\vJoySetup.exe');
+  WizardForm.PreparingLabel.Caption := CustomMessage('InstallingVJoy');
+  WizardForm.PreparingLabel.Visible := True;
+  ExtractTemporaryFile('{#VJoySetupName}');
+  InstallerPath := ExpandConstant('{tmp}\{#VJoySetupName}');
   if CompareText(GetSHA256OfFile(InstallerPath), '{#VJoyHash}') <> 0 then
   begin
     Result := 'The bundled vJoy installer could not be verified. Download SherpaAxis Setup again.';
     Exit;
   end;
-  if not Exec(InstallerPath,
-    '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RESTARTEXITCODE=3010 /COMPONENTS="Apps,Apps\vJoyConf"',
-    '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+  ExtractTemporaryFile('Run-VJoyInstaller.ps1');
+  LogFile := ChangeFileExt(ExpandConstant('{log}'), '.vjoy.log');
+  Log('Starting vJoy installer. Driver log: ' + LogFile);
+  if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\Run-VJoyInstaller.ps1') +
+    '" -InstallerPath "' + InstallerPath + '" -LogPath "' + LogFile + '" -TimeoutMs {#VJoyTimeoutMs}',
+    '', SW_HIDE, ewWaitUntilTerminated, ExitCode, nil) then
   begin
     Result := 'Could not start vJoy installation: ' + SysErrorMessage(ExitCode);
     Exit;
   end;
   Log(Format('vJoy installation returned %d', [ExitCode]));
+  if ExitCode = 258 then
+  begin
+    Result := FmtMessage(CustomMessage('VJoyInstallerTimedOut'), [CustomMessage('VJoyInstallerActive'), LogFile]);
+    Exit;
+  end;
   if (ExitCode <> 0) and (ExitCode <> 3010) then
   begin
     Result := Format('vJoy installation failed (code %d). Restart Windows and run Setup again.', [ExitCode]);
@@ -362,8 +396,24 @@ begin
   end;
   DriverInstalled := True;
   if not PreExisting then RecordNewDriver('VJoy');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := CheckVendorControl;
+  if Result <> '' then Exit;
+#ifndef InstallerTest
+  if CompareText(RemoveBackslashUnlessRoot(ExpandFileName(WizardDirValue)),
+    ExpandConstant('{autopf}\SherpaAxis')) <> 0 then
+  begin
+    Result := 'SherpaAxis must be installed in Program Files so its driver setup tools remain protected.';
+    Exit;
   end;
-  Result := PrepareHidHide;
+#endif
+  if ExpandConstant('{param:AUTOUPDATE|0}') = '1' then Exit;
+  Result := PrepareVJoy;
+  if Result = '' then Result := PrepareHidHide;
+  if Result <> '' then Log(Result);
 end;
 
 procedure ConfigureDfuDriver;

@@ -127,6 +127,11 @@ included. An existing Windows startup entry for the installing user is updated
 to the installed executable; startup is not enabled automatically. vJoy is
 installed when missing; an existing incompatible driver is
 preserved and reported for repair. Existing virtual devices are preserved.
+Setup waits up to five minutes for the bundled vJoy installer and writes its log
+next to the Setup log with a `.vjoy.log` suffix. If the time limit is reached,
+Setup stops before installing the app and lets the driver installer finish.
+If vJoy remains stuck, restart Windows. Before retrying, close controller apps
+and games and temporarily disconnect pedals and other game controllers.
 
 Setup runs the app's configuration helper without starting normal pedal input
 or output. If the driver or device setup requires a restart, a one-time SYSTEM
